@@ -6,6 +6,7 @@
  */
 
 #include "util.h"
+#include <float.h>
 #include <jansson.h>
 #include <math.h>
 #include <stdio.h>
@@ -152,6 +153,123 @@ static void test_multibyte_decimal_point(void) {
 }
 #endif
 
+/* Copy the significant digits of a number without leading and trailing zeros. */
+static void significant_digits(const char *text, char *digits) {
+    size_t length = 0;
+
+    for (; *text && *text != 'e'; text++) {
+        if (*text >= (length ? '0' : '1') && *text <= '9')
+            digits[length++] = *text;
+    }
+    while (length > 0 && digits[length - 1] == '0')
+        length--;
+    digits[length] = '\0';
+}
+
+static char *encode_real(double value, size_t flags) {
+    json_t *real = json_real(value);
+    char *text = json_dumps(real, JSON_ENCODE_ANY | flags);
+
+    if (!text)
+        fail("unable to encode a real");
+    json_decref(real);
+    return text;
+}
+
+static double decode_real(const char *text) {
+    json_t *real = json_loads(text, JSON_DECODE_ANY, NULL);
+    double value = json_real_value(real);
+
+    if (!json_is_real(real))
+        fail("an encoded real was not decoded as a real");
+    json_decref(real);
+    return value;
+}
+
+#if DTOA_ENABLED
+/* Compare the digits with the C library's correctly rounded output. */
+static void check_shortest_digits(const char *text, double value) {
+    char expected[64], expected_digits[64], digits[64];
+    int length;
+
+    significant_digits(text, digits);
+    length = (int)strlen(digits);
+    if (length > 1) {
+        sprintf(expected, "%.*e", length - 2, value);
+        if (strtod(expected, NULL) == value)
+            fail("a real was encoded with too many digits");
+    }
+
+    sprintf(expected, "%.*e", length - 1, value);
+    significant_digits(expected, expected_digits);
+    if (strtod(expected, NULL) == value && strcmp(digits, expected_digits) != 0)
+        fail("a real was not encoded with the closest digits");
+}
+#endif
+
+static void check_default_digits(double value) {
+    char *text = encode_real(value, 0);
+
+    if (decode_real(text) != value)
+        fail("an encoded real was not decoded as the same value");
+#if DTOA_ENABLED
+    check_shortest_digits(text, value);
+#endif
+    free(text);
+}
+
+static void check_precision(double value, int precision) {
+    char expected[64], expected_digits[64], digits[64];
+    char *text = encode_real(value, JSON_REAL_PRECISION(precision));
+
+    sprintf(expected, "%.*e", precision - 1, value);
+    significant_digits(expected, expected_digits);
+    significant_digits(text, digits);
+    if (strcmp(digits, expected_digits) != 0)
+        fail("a real was encoded with wrong digits when precision was set");
+    if (decode_real(text) != strtod(expected, NULL))
+        fail("a real was encoded with a wrong exponent when precision was set");
+    free(text);
+}
+
+static double random_real(void) {
+    static unsigned long state = 1;
+    double value = 0;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        state = (state * 1103515245UL + 12345UL) & 0x7FFFFFFFUL;
+        value = value * 65536 + (double)(state >> 15);
+    }
+    state = (state * 1103515245UL + 12345UL) & 0x7FFFFFFFUL;
+    return ldexp(value, (int)(state >> 15) % 2000 - 1060);
+}
+
+static void test_encoded_digits(void) {
+    int i;
+
+    check_default_digits(DBL_MAX);
+
+    /* The gap between adjacent doubles changes at powers of two. */
+    for (i = -1074; i < 1024; i++) {
+        check_default_digits(ldexp(1.0, i));
+        check_default_digits(ldexp(1.0 + ldexp(1.0, -52), i));
+        check_default_digits(ldexp(1.0 - ldexp(1.0, -53), i));
+    }
+
+    /* The midpoint of two adjacent doubles is a shorter decimal than either of
+       them, but it is decoded as only one of them. */
+    for (i = 0; i < 20; i++)
+        check_default_digits(ldexp(1.0, 54) + 4 * i);
+
+    for (i = 0; i < 2000; i++) {
+        double value = random_real();
+
+        check_default_digits(value);
+        check_precision(value, 1 + i % 17);
+    }
+}
+
 static void run_tests() {
     json_t *integer, *real;
     json_int_t i;
@@ -202,6 +320,7 @@ static void run_tests() {
     test_inifity();
 #endif
     test_bad_args();
+    test_encoded_digits();
 #if !defined(HAVE_CONFIG_H) || (HAVE_LOCALE_H && defined(HAVE_SETLOCALE))
     test_multibyte_decimal_point();
 #endif
